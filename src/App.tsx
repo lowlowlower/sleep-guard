@@ -5,6 +5,7 @@ import {
   isPermissionGranted,
   requestPermission,
 } from "@tauri-apps/plugin-notification";
+import AfternoonPanel from "./AfternoonPanel";
 import "./App.css";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -27,6 +28,15 @@ interface Schedule {
   action: string;
   warn_minutes: number;
   enabled: boolean;
+}
+
+interface BreakStatus {
+  configured: boolean;
+  enabled: boolean;
+  mode: "working" | "resting";
+  remaining_seconds: number;
+  interval_minutes: number;
+  rest_minutes: number;
 }
 
 type ActionKey = "lock" | "shutdown" | "restart";
@@ -121,6 +131,11 @@ export default function App() {
   const [showWarn, setShowWarn] = useState(false);
   const [warnPayload, setWarnPayload] = useState(0);
 
+  // Break (work-rest cycle) state
+  const [breakStatus, setBreakStatus] = useState<BreakStatus | null>(null);
+  const [intervalMins, setIntervalMins] = useState(45);
+  const [restMins, setRestMins] = useState(5);
+
   // Clock
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
@@ -160,6 +175,21 @@ export default function App() {
         setHasSchedule(true);
       }
     });
+    invoke<BreakStatus | null>("get_break").then((b) => {
+      if (b) {
+        setIntervalMins(b.interval_minutes);
+        setRestMins(b.rest_minutes);
+      }
+    });
+  }, []);
+
+  // Break status listener
+  useEffect(() => {
+    let unsub: (() => void) | undefined;
+    listen<BreakStatus>("break_status", (e) => {
+      setBreakStatus(e.payload);
+    }).then((fn) => { unsub = fn; });
+    return () => unsub?.();
   }, []);
 
   const handleActivate = async () => {
@@ -186,6 +216,26 @@ export default function App() {
   const handleSnooze = async (mins: number) => {
     await invoke("snooze", { minutes: mins });
     setShowWarn(false);
+  };
+
+  const handleBreakStart = async () => {
+    await invoke("set_break", {
+      intervalMinutes: intervalMins,
+      restMinutes: restMins,
+    });
+  };
+
+  const handleBreakCancel = async () => {
+    await invoke("cancel_break");
+  };
+
+  const handleBreakToggle = async () => {
+    if (!breakStatus) return;
+    await invoke("toggle_break", { enabled: !breakStatus.enabled });
+  };
+
+  const handleEndBreakNow = async () => {
+    await invoke("end_break_now");
   };
 
   // Ring computation
@@ -416,7 +466,80 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {/* ── Forced break cycle ── */}
+        <div style={{ height: 1, background: "rgba(255,255,255,0.06)" }} />
+
+        <div>
+          <Label>强制休息（间隔 / 时长）</Label>
+          <div style={styles.card}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-around", gap: 16 }}>
+              <div style={{ textAlign: "center" }}>
+                <Spinner value={intervalMins} max={240} onChange={(v) => setIntervalMins(Math.max(1, v))} />
+                <div style={{ fontSize: 11, color: "#64748b", marginTop: 4 }}>工作 (分钟)</div>
+              </div>
+              <span style={{ fontSize: 22, color: "#334155" }}>/</span>
+              <div style={{ textAlign: "center" }}>
+                <Spinner value={restMins} max={60} onChange={(v) => setRestMins(Math.max(1, v))} />
+                <div style={{ fontSize: 11, color: "#64748b", marginTop: 4 }}>休息 (分钟)</div>
+              </div>
+            </div>
+
+            {breakStatus?.configured && (
+              <div style={{ marginTop: 12, fontSize: 12, color: "#94a3b8", textAlign: "center" }}>
+                {breakStatus.mode === "resting" ? "💤 休息中" : "💼 工作中"} · 剩余{" "}
+                <span style={{ fontFamily: "monospace", color: "#a5b4fc" }}>
+                  {pad(Math.floor(breakStatus.remaining_seconds / 60))}:
+                  {pad(breakStatus.remaining_seconds % 60)}
+                </span>
+                {!breakStatus.enabled && " · ⏸ 已暂停"}
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
+            <button onClick={handleBreakStart} style={styles.primaryBtn}>
+              {breakStatus?.configured ? "↻  更新循环" : "▶  启动循环"}
+            </button>
+            {breakStatus?.configured && (
+              <>
+                <button
+                  onClick={handleBreakToggle}
+                  style={{
+                    ...styles.iconBtn,
+                    borderColor: breakStatus.enabled ? "rgba(245,158,11,0.45)" : "rgba(74,222,128,0.45)",
+                    background: breakStatus.enabled ? "rgba(245,158,11,0.12)" : "rgba(74,222,128,0.12)",
+                    color: breakStatus.enabled ? "#fbbf24" : "#4ade80",
+                  }}
+                >
+                  {breakStatus.enabled ? "⏸" : "▶"}
+                </button>
+                <button onClick={handleBreakCancel} style={styles.cancelBtn}>✕</button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* ── Afternoon dip protection ── */}
+        <div style={{ height: 1, background: "rgba(255,255,255,0.06)" }} />
+        <AfternoonPanel />
       </div>
+
+      {/* ── Forced rest overlay ── */}
+      {breakStatus?.mode === "resting" && breakStatus.configured && (
+        <div style={styles.restOverlay}>
+          <div style={styles.restIcon}>☕</div>
+          <div style={styles.restTitle}>强制休息中</div>
+          <div style={styles.restSubtitle}>请离开屏幕，活动一下身体</div>
+          <div style={styles.restCountdown}>
+            {pad(Math.floor(breakStatus.remaining_seconds / 60))}:
+            {pad(breakStatus.remaining_seconds % 60)}
+          </div>
+          <button onClick={handleEndBreakNow} style={styles.restSkipBtn}>
+            提前结束休息
+          </button>
+        </div>
+      )}
 
       <style>{`
         * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -586,5 +709,49 @@ const styles: Record<string, CSSProperties> = {
     fontSize: 12,
     fontWeight: 500,
     transition: "all 0.2s",
+  },
+  restOverlay: {
+    position: "fixed",
+    inset: 0,
+    zIndex: 9999,
+    background: "linear-gradient(160deg, rgba(13,13,28,0.97), rgba(30,41,59,0.97))",
+    backdropFilter: "blur(8px)",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+    padding: 24,
+  },
+  restIcon: {
+    fontSize: 64,
+  },
+  restTitle: {
+    fontSize: 24,
+    fontWeight: 700,
+    color: "#a5b4fc",
+    letterSpacing: "0.05em",
+  },
+  restSubtitle: {
+    fontSize: 13,
+    color: "#94a3b8",
+  },
+  restCountdown: {
+    fontFamily: "monospace",
+    fontSize: 72,
+    fontWeight: 700,
+    color: "#f1f5f9",
+    margin: "12px 0",
+    letterSpacing: "0.04em",
+  },
+  restSkipBtn: {
+    padding: "10px 22px",
+    borderRadius: 14,
+    border: "1px solid rgba(255,255,255,0.12)",
+    background: "rgba(255,255,255,0.04)",
+    color: "#64748b",
+    cursor: "pointer",
+    fontSize: 12,
+    fontWeight: 500,
   },
 };
